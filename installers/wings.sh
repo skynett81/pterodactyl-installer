@@ -157,7 +157,9 @@ ptdl_dl() {
 
   mkdir -p /etc/pterodactyl
 
-  want=$(wings_expected_sha256) || want=""
+  # PTERODACTYL_WINGS_SHA256 (set by unattended/wings.sh --wings-sha256) overrides the GitHub digest.
+  want="${PTERODACTYL_WINGS_SHA256:-}"
+  [ -n "$want" ] || want=$(wings_expected_sha256) || want=""
   if [[ ! "$want" =~ ^[0-9a-f]{64}$ ]]; then
     error "Could not find a sha256 digest for wings_linux_$ARCH in release $PTERODACTYL_WINGS_VERSION. Aborting (nothing installed)."
     exit 1

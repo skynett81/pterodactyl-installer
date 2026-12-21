@@ -27,8 +27,17 @@ set -e -o pipefail
 #
 # Flags:
 #   --panel-url URL        Panel address (required)
-#   --token TOKEN          Deploy token from the panel (required unless config.yml exists)
-#   --node ID              Node id (required unless config.yml exists)
+#   --token TOKEN          Deploy token from the panel (required unless config.yml exists or --license is used)
+#   --node ID              Node id (required unless config.yml exists or --license is used)
+#   --license KEY          GamePanel licence key (GPL-XXXX-XXXX-XXXX-XXXX). Alternative to --token/--node:
+#                          the panel validates the licence (before anything is installed), creates or reuses the
+#                          node and returns config.yml. Needs --fqdn. The key can also be given as GP_LICENSE_KEY
+#                          (then it is not visible in the process list). It is sent in a POST body, never in a URL.
+#   --memory-mb N          Node memory for a new node (default: this server's RAM)   [with --license]
+#   --disk-mb N            Node disk for a new node (default: size of /var/lib)      [with --license]
+#   --name NAME            Node name in the panel (default: Wings <fqdn>)            [with --license]
+#   --alloc IP:START-END   Create allocations for a new node, for example 203.0.113.5:25565-25664 [with --license]
+#   --wings-sha256 HEX     Expected sha256 of the Wings binary (default: digest from the GitHub release)
 #   --fqdn HOST            Node FQDN. Set it when the node uses https: a Let's Encrypt certificate is
 #                          obtained with certbot (standalone, port 80) if it does not exist
 #   --email ADDRESS        Let's Encrypt contact (optional)
@@ -41,7 +50,7 @@ set -e -o pipefail
 #
 # Exit codes: 0 ok, 1 error, 2 installed but not started (certificate), 3 started but not answering.
 
-PANEL_URL="" TOKEN="" NODE_ID="" FQDN="" EMAIL="" WINGS_VERSION="" RECONFIGURE=false SKIP_DNS=false FORCE_VIRT=false INSECURE=false
+PANEL_URL="" TOKEN="" NODE_ID="" LICENSE="${GP_LICENSE_KEY:-}" MEM_MB="" DISK_MB="" NODE_NAME="" ALLOC="" WINGS_SHA="" FQDN="" EMAIL="" WINGS_VERSION="" RECONFIGURE=false SKIP_DNS=false FORCE_VIRT=false INSECURE=false
 
 # Where to fetch the rest of the installer from: the fork, pinned. Never the default (upstream master).
 export GITHUB_BASE_URL="${GITHUB_BASE_URL:-https://raw.githubusercontent.com/skynett81/pterodactyl-installer}"
@@ -64,6 +73,8 @@ source /tmp/lib.sh
 fn_exists() { declare -F "$1" >/dev/null; }
 ! fn_exists lib_loaded && echo "* ERROR: Could not load lib script" && exit 1
 
+TMP_FILES=()
+trap 'rm -f "${TMP_FILES[@]}"' EXIT
 WINGS_CONF="/etc/pterodactyl/config.yml"
 WINGS_BIN="/usr/local/bin/wings"
 SCHEME="https"
@@ -73,12 +84,18 @@ usage() { sed -n '/^# Installs Wings/,/^# Exit codes/p' "${BASH_SOURCE[0]:-$0}" 
 parse_args() {
   while [ $# -gt 0 ]; do
     case "$1" in
-    --panel-url | --token | --node | --fqdn | --email | --wings-version)
+    --panel-url | --token | --node | --license | --memory-mb | --disk-mb | --name | --alloc | --wings-sha256 | --fqdn | --email | --wings-version)
       [ $# -ge 2 ] || { error "$1 requires a value."; exit 1; }
       case "$1" in
       --panel-url) PANEL_URL="$2" ;;
       --token) TOKEN="$2" ;;
       --node) NODE_ID="$2" ;;
+      --license) LICENSE="$2" ;;
+      --memory-mb) MEM_MB="$2" ;;
+      --disk-mb) DISK_MB="$2" ;;
+      --name) NODE_NAME="$2" ;;
+      --alloc) ALLOC="$2" ;;
+      --wings-sha256) WINGS_SHA="$2" ;;
       --fqdn) FQDN="$2" ;;
       --email) EMAIL="$2" ;;
       --wings-version) WINGS_VERSION="$2" ;;
@@ -101,11 +118,24 @@ parse_args() {
     error "The panel URL uses http. Use https, or --allow-insecure for testing."
     exit 1
   fi
-  if [ ! -f "$WINGS_CONF" ] || [ "$RECONFIGURE" == true ]; then
+  unset GP_LICENSE_KEY
+  if [ -n "$LICENSE" ]; then
+    LICENSE=$(tr '[:lower:]' '[:upper:]' <<<"$LICENSE")
+    [[ "$LICENSE" =~ ^GPL-[0-9A-Z]{4}(-[0-9A-Z]{4}){3}$ ]] || { error "The licence key looks wrong. It must look like GPL-XXXX-XXXX-XXXX-XXXX (copy all of it from the panel)."; exit 1; }
+    [ -z "$TOKEN$NODE_ID" ] || { error "Use either --license or --token/--node, not both."; exit 1; }
+    [ -n "$FQDN" ] || { error "--fqdn is required with --license (the node's host name, which must point at this server)."; exit 1; }
+    for v in "$MEM_MB" "$DISK_MB"; do [ -z "$v" ] || [[ "$v" =~ ^[0-9]+$ ]] || { error "--memory-mb and --disk-mb must be whole numbers (MB)."; exit 1; }; done
+    [ -z "$NODE_NAME" ] || [[ "$NODE_NAME" =~ ^[[:alnum:]\ ._-]{1,100}$ ]] || { error "Invalid --name."; exit 1; }
+    [ -z "$ALLOC" ] || [[ "$ALLOC" =~ ^[0-9]{1,3}(\.[0-9]{1,3}){3}:[0-9]{4,5}-[0-9]{4,5}$ ]] || { error "--alloc must look like 203.0.113.5:25565-25664."; exit 1; }
+  elif [ ! -f "$WINGS_CONF" ] || [ "$RECONFIGURE" == true ]; then
     [ -n "$TOKEN" ] || { error "--token is required (Configuration > Generate Token in the panel)."; exit 1; }
     [ -n "$NODE_ID" ] || { error "--node is required."; exit 1; }
     [[ "$TOKEN" =~ ^[A-Za-z0-9._-]+$ ]] || { error "--token contains invalid characters."; exit 1; }
     [[ "$NODE_ID" =~ ^[0-9]+$ ]] || { error "--node must be a number."; exit 1; }
+  fi
+  if [ -n "$WINGS_SHA" ] && ! [[ "$WINGS_SHA" =~ ^[0-9a-fA-F]{64}$ ]]; then
+    error "--wings-sha256 must be 64 hex characters."
+    exit 1
   fi
   if [ -n "$FQDN" ]; then
     FQDN="${FQDN%.}"
@@ -221,8 +251,69 @@ install_node() {
   export CONFIGURE_LETSENCRYPT=false FQDN="$FQDN" EMAIL="$EMAIL" LETSENCRYPT_NONINTERACTIVE=true
   [ -n "$FQDN" ] && [ "$cert_present" == false ] && export CONFIGURE_LETSENCRYPT=true
   [ -n "$WINGS_VERSION" ] && export PTERODACTYL_WINGS_VERSION="$WINGS_VERSION"
+  [ -n "$WINGS_SHA" ] && export PTERODACTYL_WINGS_SHA256="${WINGS_SHA,,}"
 
   run_installer "wings"
+}
+
+# Calls the panel's licence endpoint. Sends the key in a POST body (stdin to curl, never on a command line or in a URL).
+# $1 = dry (validate only) | real. Result: body in $PROV_BODY, HTTP code in $PROV_CODE.
+provision_call() {
+  local mode="$1" mem disk proto=(--proto '=https' --tlsv1.2) accept="application/json" dry=false
+  mem="${MEM_MB:-$(awk '/^MemTotal:/ {printf "%d", $2/1024}' /proc/meminfo)}"
+  disk="${DISK_MB:-$(df -Pm /var/lib 2>/dev/null | awk 'NR==2 {print $2}')}"
+  [[ "$mem" =~ ^[0-9]+$ && "$disk" =~ ^[0-9]+$ ]] || { error "Could not detect memory/disk. Use --memory-mb and --disk-mb."; exit 1; }
+  [ "$INSECURE" == true ] && proto=()
+  [ "$mode" == dry ] && dry=true || accept="application/x-yaml"
+  ensure_jq
+  PROV_BODY=$(mktemp)
+  TMP_FILES+=("$PROV_BODY")
+  PROV_CODE=$(jq -n --arg k "$LICENSE" --arg f "$FQDN" --arg n "$NODE_NAME" --arg a "$ALLOC" --argjson m "$mem" --argjson d "$disk" --argjson dry "$dry" '
+      {license_key: $k, fqdn: $f, scheme: "https", memory_mb: $m, disk_mb: $d, dry_run: $dry}
+      + (if $n != "" then {name: $n} else {} end)
+      + (if $a != "" then {allocations: {ip: ($a | split(":")[0]), start: ($a | split(":")[1] | split("-")[0] | tonumber), end: ($a | split(":")[1] | split("-")[1] | tonumber)}} else {} end)' |
+    curl -sS "${proto[@]}" -m 90 -o "$PROV_BODY" -w '%{http_code}' -X POST -H 'Content-Type: application/json' -H "Accept: $accept" \
+      --data-binary @- "$PANEL_URL/api/gp-tenant/v1/wings/provision") || PROV_CODE="000"
+}
+
+provision_fail() {
+  local msg kode
+  msg=$(jq -r '.feil // empty' "$PROV_BODY" 2>/dev/null || true)
+  kode=$(jq -r '.kode // empty' "$PROV_BODY" 2>/dev/null || true)
+  case "$PROV_CODE" in
+  000) error "Could not reach the panel at $PANEL_URL. Check the address and the network." ;;
+  404) error "Licence not found: ${msg:-unknown key}" ;;
+  403) error "The licence cannot be used: ${msg:-not active or suspended}" ;;
+  409) error "Licence/host conflict: ${msg:-already linked to another node}" ;;
+  429) error "Too many attempts: ${msg:-wait a little and try again}" ;;
+  *) error "The panel refused (HTTP $PROV_CODE${kode:+, $kode}): ${msg:-no message}" ;;
+  esac
+  exit 1
+}
+
+# Validates the licence BEFORE anything is installed (dry run: nothing is created in the panel).
+license_precheck() {
+  output "Checking the licence with the panel ..."
+  provision_call dry
+  case "$PROV_CODE" in 200) ;; *) provision_fail ;; esac
+  success "Licence accepted."
+}
+
+license_configure() {
+  if [ -f "$WINGS_CONF" ] && [ "$RECONFIGURE" != true ]; then
+    success "$WINGS_CONF already exists; not fetching it again (use --reconfigure)."
+    return 0
+  fi
+  output "Creating/fetching the node in the panel ..."
+  provision_call real
+  case "$PROV_CODE" in 200 | 201) ;; *) provision_fail ;; esac
+  if ! grep -q '^token:' "$PROV_BODY" || ! grep -q '^remote:' "$PROV_BODY"; then
+    error "The panel's answer is not a Wings configuration."
+    exit 1
+  fi
+  mkdir -p /etc/pterodactyl
+  install -m 600 "$PROV_BODY" "$WINGS_CONF"
+  success "Configuration saved to $WINGS_CONF (node $( [ "$PROV_CODE" == 201 ] && echo created || echo reused ))"
 }
 
 configure_wings() {
@@ -267,12 +358,13 @@ main() {
 
   parse_args "$@"
   check_system
+  [ -z "$LICENSE" ] || license_precheck
   [ -x "$WINGS_BIN" ] && before_sha=$(sha256sum "$WINGS_BIN" | cut -d' ' -f1)
 
   install_node
 
   after_sha=$(sha256sum "$WINGS_BIN" | cut -d' ' -f1)
-  configure_wings
+  if [ -n "$LICENSE" ]; then license_configure; else configure_wings; fi
 
   if ! check_certificate; then
     warning "$PROBLEM"
