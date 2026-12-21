@@ -268,8 +268,9 @@ provision_call() {
   ensure_jq
   PROV_BODY=$(mktemp)
   TMP_FILES+=("$PROV_BODY")
-  PROV_CODE=$(jq -n --arg k "$LICENSE" --arg f "$FQDN" --arg n "$NODE_NAME" --arg a "$ALLOC" --argjson m "$mem" --argjson d "$disk" --argjson dry "$dry" '
-      {license_key: $k, fqdn: $f, scheme: "https", memory_mb: $m, disk_mb: $d, dry_run: $dry}
+  # The key goes to jq through the environment (not argv) and on to curl through stdin, so it is never in a process list.
+  PROV_CODE=$(GP_JQ_KEY="$LICENSE" jq -n --arg f "$FQDN" --arg n "$NODE_NAME" --arg a "$ALLOC" --argjson m "$mem" --argjson d "$disk" --argjson dry "$dry" '
+      {license_key: $ENV.GP_JQ_KEY, fqdn: $f, scheme: "https", memory_mb: $m, disk_mb: $d, dry_run: $dry}
       + (if $n != "" then {name: $n} else {} end)
       + (if $a != "" then {allocations: {ip: ($a | split(":")[0]), start: ($a | split(":")[1] | split("-")[0] | tonumber), end: ($a | split(":")[1] | split("-")[1] | tonumber)}} else {} end)' |
     curl -sS "${proto[@]}" -m 90 -o "$PROV_BODY" -w '%{http_code}' -X POST -H 'Content-Type: application/json' -H "Accept: $accept" \

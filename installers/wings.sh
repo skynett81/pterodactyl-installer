@@ -73,7 +73,8 @@ enable_services() {
 }
 
 docker_present() {
-  command -v docker >/dev/null 2>&1
+  # Real Docker only: the podman-docker shim on Rocky/Alma also provides a "docker" command.
+  command -v docker >/dev/null 2>&1 && ! docker --version 2>/dev/null | grep -qi podman
 }
 
 dep_install() {
