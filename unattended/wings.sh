@@ -269,8 +269,13 @@ provision_call() {
   PROV_BODY=$(mktemp)
   TMP_FILES+=("$PROV_BODY")
   # The key goes to jq through the environment (not argv) and on to curl through stdin, so it is never in a process list.
-  PROV_CODE=$(GP_JQ_KEY="$LICENSE" jq -n --arg f "$FQDN" --arg n "$NODE_NAME" --arg a "$ALLOC" --argjson m "$mem" --argjson d "$disk" --argjson dry "$dry" '
-      {license_key: $ENV.GP_JQ_KEY, fqdn: $f, scheme: "https", memory_mb: $m, disk_mb: $d, dry_run: $dry}
+  # Host report for the panel's install history: a SHA-256 of the machine id (the id itself is never sent), the hostname and the Wings version.
+  local fp hn
+  fp=$({ cat /etc/machine-id 2>/dev/null || hostname; } | sha256sum | awk '{print $1}')
+  hn=$(hostname 2>/dev/null | head -c 120 || true)
+  PROV_CODE=$(GP_JQ_KEY="$LICENSE" jq -n --arg f "$FQDN" --arg n "$NODE_NAME" --arg a "$ALLOC" --arg fp "$fp" --arg hn "$hn" --arg wv "${WINGS_VERSION:-}" --argjson m "$mem" --argjson d "$disk" --argjson dry "$dry" '
+      {license_key: $ENV.GP_JQ_KEY, fqdn: $f, scheme: "https", memory_mb: $m, disk_mb: $d, dry_run: $dry, host_fingerprint: $fp, hostname: $hn}
+      + (if $wv != "" then {wings_version: $wv} else {} end)
       + (if $n != "" then {name: $n} else {} end)
       + (if $a != "" then {allocations: {ip: ($a | split(":")[0]), start: ($a | split(":")[1] | split("-")[0] | tonumber), end: ($a | split(":")[1] | split("-")[1] | tonumber)}} else {} end)' |
     curl -sS "${proto[@]}" -m 90 -o "$PROV_BODY" -w '%{http_code}' -X POST -H 'Content-Type: application/json' -H "Accept: $accept" \
