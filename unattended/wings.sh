@@ -48,6 +48,9 @@ set -e -o pipefail
 #   --allow-insecure       Allow a plain http panel URL (testing only)
 #   -h, --help             Show this help
 #
+# Licence: with --license the panel is asked first (dry run) and nothing is installed unless the licence is valid; the report includes an HMAC
+# fingerprint of this machine, the host name and the Wings version. With --token/--node the panel only hands out the configuration for a node that has an active licence.
+#
 # Exit codes: 0 ok, 1 error, 2 installed but not started (certificate), 3 started but not answering.
 
 PANEL_URL="" TOKEN="" NODE_ID="" LICENSE="${GP_LICENSE_KEY:-}" MEM_MB="" DISK_MB="" NODE_NAME="" ALLOC="" WINGS_SHA="" FQDN="" EMAIL="" WINGS_VERSION="" RECONFIGURE=false SKIP_DNS=false FORCE_VIRT=false INSECURE=false
@@ -256,6 +259,16 @@ install_node() {
   run_installer "wings"
 }
 
+# HMAC-SHA256 over "<machine-id>\n<host name>" with a fixed context key. The message goes in through stdin, so neither the machine id nor
+# the host name ever appears in a process list, and only the 64-character digest is sent to the panel.
+host_fingerprint() {
+  local mid hn
+  mid=$(cat /etc/machine-id 2>/dev/null || cat /var/lib/dbus/machine-id 2>/dev/null || true)
+  hn=$(hostname 2>/dev/null || true)
+  [ -n "$mid" ] || { error "This server has no /etc/machine-id, so it cannot be told apart from other machines. Create one with 'systemd-machine-id-setup' and run the command again." >&2; exit 1; }
+  printf '%s\n%s' "$mid" "$hn" | openssl dgst -sha256 -hmac "gamepanel-wings-host-v1" -r | awk '{print $1}'
+}
+
 # Calls the panel's licence endpoint. Sends the key in a POST body (stdin to curl, never on a command line or in a URL).
 # $1 = dry (validate only) | real. Result: body in $PROV_BODY, HTTP code in $PROV_CODE.
 provision_call() {
@@ -269,10 +282,11 @@ provision_call() {
   PROV_BODY=$(mktemp)
   TMP_FILES+=("$PROV_BODY")
   # The key goes to jq through the environment (not argv) and on to curl through stdin, so it is never in a process list.
-  # Host report for the panel's install history: a SHA-256 of the machine id (the id itself is never sent), the hostname and the Wings version.
+  # Host report for the panel (licence = one machine per node): an HMAC of the machine id and host name (neither is sent), the host name and the Wings version.
   local fp hn
-  fp=$({ cat /etc/machine-id 2>/dev/null || hostname; } | sha256sum | awk '{print $1}')
-  hn=$(hostname 2>/dev/null | head -c 120 || true)
+  command -v openssl >/dev/null 2>&1 || { update_repos; install_packages "openssl"; }  # outside the command substitution: installer output must not end up in the digest
+  fp=$(host_fingerprint) || exit 1
+  hn=$(hostname 2>/dev/null | tr -d '\000-\037' | head -c 120 || true)
   PROV_CODE=$(GP_JQ_KEY="$LICENSE" jq -n --arg f "$FQDN" --arg n "$NODE_NAME" --arg a "$ALLOC" --arg fp "$fp" --arg hn "$hn" --arg wv "${WINGS_VERSION:-}" --argjson m "$mem" --argjson d "$disk" --argjson dry "$dry" '
       {license_key: $ENV.GP_JQ_KEY, fqdn: $f, scheme: "https", memory_mb: $m, disk_mb: $d, dry_run: $dry, host_fingerprint: $fp, hostname: $hn}
       + (if $wv != "" then {wings_version: $wv} else {} end)
@@ -332,7 +346,7 @@ configure_wings() {
   [ "$INSECURE" == true ] && args+=(--allow-insecure)
   output "Fetching the node configuration from the panel ..."
   if ! "$WINGS_BIN" "${args[@]}"; then
-    error "wings configure failed. The token may be used or expired: create a new one in the panel. Also check that $PANEL_URL is reachable from here."
+    error "wings configure failed. The token may be used or expired (create a new one in the panel), or the node has no active licence (the panel refuses to hand out the configuration without one: check the node's licence in the panel). Also check that $PANEL_URL is reachable from here."
     exit 1
   fi
   chmod 600 "$WINGS_CONF"
