@@ -284,7 +284,7 @@ provision_call() {
   # The key goes to jq through the environment (not argv) and on to curl through stdin, so it is never in a process list.
   # Host report for the panel (licence = one machine per node): an HMAC of the machine id and host name (neither is sent), the host name and the Wings version.
   local fp hn
-  command -v openssl >/dev/null 2>&1 || { update_repos; install_packages "openssl"; }  # outside the command substitution: installer output must not end up in the digest
+  command -v openssl >/dev/null 2>&1 || { error "openssl is missing (it is needed for the machine fingerprint). Install the openssl package and run the command again. Nothing has been installed yet."; exit 1; }
   fp=$(host_fingerprint) || exit 1
   hn=$(hostname 2>/dev/null | tr -d '\000-\037' | head -c 120 || true)
   PROV_CODE=$(GP_JQ_KEY="$LICENSE" jq -n --arg f "$FQDN" --arg n "$NODE_NAME" --arg a "$ALLOC" --arg fp "$fp" --arg hn "$hn" --arg wv "${WINGS_VERSION:-}" --argjson m "$mem" --argjson d "$disk" --argjson dry "$dry" '
